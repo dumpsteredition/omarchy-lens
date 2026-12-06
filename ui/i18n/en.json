@@ -1,0 +1,10 @@
+{
+  "lens.tooltip.off": "Turn Lens off",
+  "lens.tooltip.on": "Turn Lens on",
+  "lens.accessible.name": "Lens",
+  "lens.accessible.error": "Lens could not start. Activate to retry.",
+  "lens.accessible.starting": "Lens is starting.",
+  "lens.accessible.stopping": "Lens is stopping.",
+  "lens.accessible.active": "Lens is on.",
+  "lens.accessible.off": "Lens is off."
+}

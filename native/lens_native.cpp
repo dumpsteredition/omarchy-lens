@@ -1,0 +1,602 @@
+#include "lens_policy.hpp"
+
+#include <plugins/PluginAPI.hpp>
+#include <desktop/state/ViewHitTester.hpp>
+#include <desktop/state/WindowState.hpp>
+#include <desktop/state/FocusState.hpp>
+#include <desktop/view/Window.hpp>
+#include <desktop/view/WLSurface.hpp>
+#include <event/EventBus.hpp>
+#include <managers/fullscreen/FullscreenController.hpp>
+#include <managers/eventLoop/EventLoopManager.hpp>
+#include </usr/include/hyprland/src/managers/input/InputManager.hpp>
+#include <managers/SeatManager.hpp>
+#include <render/ElementRenderer.hpp>
+#include <render/Renderer.hpp>
+#include <render/pass/SurfacePassElement.hpp>
+#include <protocols/core/Compositor.hpp>
+#include <xwayland/XSurface.hpp>
+#include <hyprutils/signal/Listener.hpp>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <stdexcept>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace {
+using Clock = std::chrono::steady_clock;
+using Window = Desktop::View::CWindow;
+using HitTester = Desktop::CViewHitTester;
+using PassElement = CSurfacePassElement;
+using ElementRenderer = Render::IElementRenderer;
+
+constexpr const char* REQUIRED_HASH = "efb50993780079460b0cbed1363e2166a2de1d9f";
+constexpr auto TIMER_INTERVAL = std::chrono::milliseconds(16);
+
+struct WindowScale {
+    PHLWINDOWREF window;
+    float from = Lens::MAX_SCALE;
+    float target = Lens::MAX_SCALE;
+    float lastApplied = Lens::MAX_SCALE;
+    Clock::time_point started = Clock::now();
+    bool finalConfigureSent = false;
+};
+
+HANDLE g_plugin = nullptr;
+bool g_enabled = false;
+std::unordered_map<Window*, WindowScale> g_windows;
+SP<CEventLoopTimer> g_timer;
+CHyprSignalListener g_openListener;
+
+CFunctionHook* g_realToReportSizeHook = nullptr;
+CFunctionHook* g_sendWindowSizeHook = nullptr;
+CFunctionHook* g_getTexBoxHook = nullptr;
+CFunctionHook* g_calculateUVHook = nullptr;
+CFunctionHook* g_windowSurfaceAtHook = nullptr;
+CFunctionHook* g_surfaceLocalAtHook = nullptr;
+CFunctionHook* g_setPointerFocusHook = nullptr;
+CFunctionHook* g_sendPointerMotionHook = nullptr;
+
+using RealToReportSizeFn = Vector2D (*)(Window*);
+using SendWindowSizeFn = void (*)(Window*, bool);
+using GetTexBoxFn = CBox (*)(PassElement*);
+using CalculateUVFn = void (*)(ElementRenderer*, PHLWINDOW, SP<CWLSurfaceResource>, PHLMONITOR, bool, const Vector2D&, const Vector2D&, bool);
+using WindowSurfaceAtFn = SP<CWLSurfaceResource> (*)(const HitTester*, const Vector2D&, PHLWINDOW, Vector2D&);
+using SurfaceLocalAtFn = Vector2D (*)(const HitTester*, const Vector2D&, PHLWINDOW, SP<CWLSurfaceResource>);
+using SetPointerFocusFn = void (*)(CSeatManager*, SP<CWLSurfaceResource>, const Vector2D&);
+using SendPointerMotionFn = void (*)(CSeatManager*, uint32_t, const Vector2D&);
+
+RealToReportSizeFn originalRealToReportSize() {
+    return reinterpret_cast<RealToReportSizeFn>(g_realToReportSizeHook->m_original);
+}
+
+SendWindowSizeFn originalSendWindowSize() {
+    return reinterpret_cast<SendWindowSizeFn>(g_sendWindowSizeHook->m_original);
+}
+
+GetTexBoxFn originalGetTexBox() {
+    return reinterpret_cast<GetTexBoxFn>(g_getTexBoxHook->m_original);
+}
+
+CalculateUVFn originalCalculateUV() {
+    return reinterpret_cast<CalculateUVFn>(g_calculateUVHook->m_original);
+}
+
+WindowSurfaceAtFn originalWindowSurfaceAt() {
+    return reinterpret_cast<WindowSurfaceAtFn>(g_windowSurfaceAtHook->m_original);
+}
+
+SurfaceLocalAtFn originalSurfaceLocalAt() {
+    return reinterpret_cast<SurfaceLocalAtFn>(g_surfaceLocalAtHook->m_original);
+}
+
+float scaleAt(const WindowScale& state, Clock::time_point now) {
+    const double elapsed = std::chrono::duration<double>(now - state.started).count();
+    return Lens::ease(state.from, state.target, elapsed);
+}
+
+bool isOrdinaryTiled(const PHLWINDOW& window) {
+    if (!window)
+        return false;
+    if (Fullscreen::controller()->isFullscreen(window) || !window->m_isMapped || window->m_isFloating)
+        return false;
+
+    if (window->m_isX11) {
+        const auto xwaylandSurface = window->m_xwaylandSurface.lock();
+        return xwaylandSurface && !xwaylandSurface->m_parent.lock();
+    }
+
+    return window->m_xdgSurface && !window->parent();
+}
+
+float scaleFor(Window* window) {
+    if (!g_enabled || !window)
+        return Lens::MAX_SCALE;
+    const auto it = g_windows.find(window);
+    if (it == g_windows.end())
+        return Lens::MAX_SCALE;
+    return scaleAt(it->second, Clock::now());
+}
+
+bool isTrackedX11MainWindow(const PHLWINDOW& window) {
+    return window && window->m_isX11 && isOrdinaryTiled(window) && g_windows.find(window.get()) != g_windows.end();
+}
+
+PHLWINDOW x11PopupOwner(const PHLWINDOW& popup) {
+    if (!popup || !popup->m_isX11 || !popup->isX11OverrideRedirect())
+        return nullptr;
+
+    for (auto parent = popup->x11Parent(); parent; parent = parent->x11Parent()) {
+        if (isTrackedX11MainWindow(parent))
+            return parent;
+    }
+
+    // Some XWayland override-redirect menus have no transient parent. In that
+    // case, only associate one with the focused tiled X11 app when the client
+    // process and workspace match; never infer ownership from geometry alone.
+    const auto focused = Desktop::focusState()->window();
+    if (!isTrackedX11MainWindow(focused) || focused == popup || focused->getPID() != popup->getPID() || focused->m_workspace != popup->m_workspace ||
+        focused->m_monitor.lock() != popup->m_monitor.lock())
+        return nullptr;
+
+    return focused;
+}
+
+CBox scaledPopupBox(const CBox& box, const PHLWINDOW& owner, float scale) {
+    const Vector2D origin = owner->position(Desktop::View::IGeometric::GEOMETRIC_CURRENT);
+    CBox result = box;
+    result.x = origin.x + (box.x - origin.x) * scale;
+    result.y = origin.y + (box.y - origin.y) * scale;
+    result.w *= scale;
+    result.h *= scale;
+    return result;
+}
+
+PHLWINDOW x11PopupAt(const PHLWINDOW& owner, const Vector2D& position, float scale) {
+    if (!owner || scale >= Lens::MAX_SCALE)
+        return nullptr;
+
+    const auto& windows = Desktop::windowState()->windows();
+    for (auto it = windows.rbegin(); it != windows.rend(); ++it) {
+        const auto popup = *it;
+        if (!popup || !popup->m_isMapped || !popup->m_isX11 || !popup->isX11OverrideRedirect() || x11PopupOwner(popup) != owner)
+            continue;
+
+        if (scaledPopupBox(popup->geometricBox(Desktop::View::IGeometric::GEOMETRIC_CURRENT), owner, scale).containsPoint(position))
+            return popup;
+    }
+
+    return nullptr;
+}
+
+bool retarget(WindowScale& state, float target, Clock::time_point now) {
+    if (std::abs(state.target - target) < 0.0001F)
+        return false;
+    state.from = scaleAt(state, now);
+    state.target = target;
+    state.started = now;
+    state.finalConfigureSent = false;
+    return true;
+}
+
+void ensureAnimationTimer();
+
+void onAnimationTimer(SP<CEventLoopTimer> timer, void*) {
+    const auto now = Clock::now();
+    bool keepRunning = false;
+
+    for (auto it = g_windows.begin(); it != g_windows.end();) {
+        auto window = it->second.window.lock();
+        if (!window) {
+            it = g_windows.erase(it);
+            continue;
+        }
+
+        if (!isOrdinaryTiled(window)) {
+            it = g_windows.erase(it);
+            window->sendWindowSize(true);
+            continue;
+        }
+
+        const auto size = window->size(Desktop::View::IGeometric::GEOMETRIC_GOAL);
+        retarget(it->second, Lens::targetScale(size.x, size.y), now);
+        const float scale = scaleAt(it->second, now);
+        const bool transitionComplete = std::chrono::duration<double>(now - it->second.started).count() >= Lens::EASE_SECONDS;
+        if (!transitionComplete && std::abs(scale - it->second.lastApplied) >= 0.0005F) {
+            window->sendWindowSize(false);
+            it->second.lastApplied = scale;
+            if (g_pHyprRenderer)
+                g_pHyprRenderer->damageWindow(window, true);
+        }
+
+        if (transitionComplete && !it->second.finalConfigureSent) {
+            it->second.finalConfigureSent = true;
+            window->sendWindowSize(true);
+            if (g_pHyprRenderer)
+                g_pHyprRenderer->damageWindow(window, true);
+        }
+
+        if (std::chrono::duration<double>(now - it->second.started).count() < Lens::EASE_SECONDS)
+            keepRunning = true;
+        ++it;
+    }
+
+    if (keepRunning && g_enabled) {
+        timer->updateTimeout(TIMER_INTERVAL);
+        return;
+    }
+
+    if (g_pEventLoopManager)
+        g_pEventLoopManager->removeTimer(timer);
+    if (g_timer == timer)
+        g_timer.reset();
+}
+
+void ensureAnimationTimer() {
+    if (!g_enabled || !g_pEventLoopManager)
+        return;
+    if (g_timer && g_timer->armed())
+        return;
+
+    if (!g_timer)
+        g_timer = SP<CEventLoopTimer>(new CEventLoopTimer(TIMER_INTERVAL, onAnimationTimer, nullptr));
+    else
+        g_timer->updateTimeout(TIMER_INTERVAL);
+    g_pEventLoopManager->addTimer(g_timer);
+}
+
+void beginWindow(const PHLWINDOW& window) {
+    if (!g_enabled || !isOrdinaryTiled(window))
+        return;
+
+    const auto now = Clock::now();
+    const auto size = window->size(Desktop::View::IGeometric::GEOMETRIC_GOAL);
+    WindowScale state;
+    state.window = window;
+    state.from = Lens::MAX_SCALE;
+    state.target = Lens::targetScale(size.x, size.y);
+    state.lastApplied = Lens::MAX_SCALE;
+    state.started = now;
+    g_windows[window.get()] = state;
+
+    if (std::abs(state.target - Lens::MAX_SCALE) > 0.0005F)
+        ensureAnimationTimer();
+    window->sendWindowSize(true);
+}
+
+Vector2D hookRealToReportSize(Window* window) {
+    const auto size = originalRealToReportSize()(window);
+    if (!g_enabled || !window)
+        return size;
+
+    const auto it = g_windows.find(window);
+    if (it == g_windows.end() || !isOrdinaryTiled(it->second.window.lock()))
+        return size;
+
+    const float scale = scaleAt(it->second, Clock::now());
+    if (scale >= Lens::MAX_SCALE)
+        return size;
+    const auto scaled = size / scale;
+    return {std::round(scaled.x), std::round(scaled.y)};
+}
+
+void hookSendWindowSize(Window* window, bool force) {
+    if (!g_enabled || !window) {
+        originalSendWindowSize()(window, force);
+        return;
+    }
+
+    const auto found = g_windows.find(window);
+    if (found != g_windows.end()) {
+        auto strong = found->second.window.lock();
+        if (!strong || !isOrdinaryTiled(strong)) {
+            g_windows.erase(found);
+            originalSendWindowSize()(window, force);
+            return;
+        }
+
+        const auto size = strong->size(Desktop::View::IGeometric::GEOMETRIC_GOAL);
+        const auto now = Clock::now();
+        if (retarget(found->second, Lens::targetScale(size.x, size.y), now))
+            ensureAnimationTimer();
+        found->second.lastApplied = scaleAt(found->second, now);
+    }
+
+    originalSendWindowSize()(window, force);
+}
+
+CBox hookGetTexBox(PassElement* element) {
+    if (!element || !g_enabled || !element->m_data.pWindow)
+        return originalGetTexBox()(element);
+
+    Window* window = element->m_data.pWindow.get();
+    const auto strongWindow = window->m_self.lock();
+    const auto popupOwner = strongWindow ? x11PopupOwner(strongWindow) : PHLWINDOW{};
+    const bool separateX11Popup = popupOwner && popupOwner.get() != window;
+    const float scale = separateX11Popup ? scaleFor(popupOwner.get()) : scaleFor(window);
+    if (scale >= Lens::MAX_SCALE || (!separateX11Popup && element->m_data.mainSurface && !element->m_data.popup))
+        return originalGetTexBox()(element);
+
+    const bool squish = element->m_data.squishOversized;
+    if (!element->m_data.mainSurface)
+        element->m_data.squishOversized = false;
+    CBox box = originalGetTexBox()(element);
+    element->m_data.squishOversized = squish;
+
+    auto monitor = element->m_data.pMonitor.lock();
+    if (!monitor)
+        return box;
+
+    const auto transformWindow = separateX11Popup ? popupOwner.get() : window;
+    const Vector2D origin = transformWindow->position(Desktop::View::IGeometric::GEOMETRIC_CURRENT) - monitor->m_position;
+    box.x = origin.x + (box.x - origin.x) * scale;
+    box.y = origin.y + (box.y - origin.y) * scale;
+    box.w *= scale;
+    box.h *= scale;
+    return box;
+}
+
+void hookCalculateUV(ElementRenderer* renderer, PHLWINDOW window, SP<CWLSurfaceResource> surface, PHLMONITOR monitor, bool main, const Vector2D& projSize,
+                     const Vector2D& projSizeUnscaled, bool fixMisalignedFSV1) {
+    originalCalculateUV()(renderer, window, surface, monitor, main, projSize, projSizeUnscaled, fixMisalignedFSV1);
+
+    if (!g_enabled || !window || !surface || scaleFor(window.get()) >= Lens::MAX_SCALE || !g_pHyprRenderer)
+        return;
+
+    const auto& current = surface->m_current;
+    if (current.viewport.hasSource && current.bufferSize.x > 0.0 && current.bufferSize.y > 0.0) {
+        const auto& source = current.viewport.source;
+        g_pHyprRenderer->m_renderData.primarySurfaceUVTopLeft = {source.x / current.bufferSize.x, source.y / current.bufferSize.y};
+        g_pHyprRenderer->m_renderData.primarySurfaceUVBottomRight = {(source.x + source.width) / current.bufferSize.x,
+                                                                     (source.y + source.height) / current.bufferSize.y};
+    } else {
+        g_pHyprRenderer->m_renderData.primarySurfaceUVTopLeft = {-1.0, -1.0};
+        g_pHyprRenderer->m_renderData.primarySurfaceUVBottomRight = {-1.0, -1.0};
+    }
+}
+
+Vector2D logicalPointer(const Vector2D& position, const PHLWINDOW& window, float scale) {
+    if (scale >= Lens::MAX_SCALE || !window)
+        return position;
+    const Vector2D origin = window->position(Desktop::View::IGeometric::GEOMETRIC_GOAL);
+    return origin + (position - origin) / scale;
+}
+
+SP<CWLSurfaceResource> hookWindowSurfaceAt(const HitTester* tester, const Vector2D& position, PHLWINDOW window, Vector2D& surfaceLocal) {
+    const float scale = window ? scaleFor(window.get()) : Lens::MAX_SCALE;
+    const auto mapped = logicalPointer(position, window, scale);
+    return originalWindowSurfaceAt()(tester, mapped, std::move(window), surfaceLocal);
+}
+
+Vector2D hookSurfaceLocalAt(const HitTester* tester, const Vector2D& position, PHLWINDOW window, SP<CWLSurfaceResource> surface) {
+    const float scale = window ? scaleFor(window.get()) : Lens::MAX_SCALE;
+    const auto mapped = logicalPointer(position, window, scale);
+    return originalSurfaceLocalAt()(tester, mapped, std::move(window), std::move(surface));
+}
+
+PHLWINDOW trackedX11MainWindowForSurface(const SP<CWLSurfaceResource>& surface) {
+    if (!surface)
+        return nullptr;
+
+    const auto wlSurface = Desktop::View::CWLSurface::fromResource(surface);
+    if (!wlSurface)
+        return nullptr;
+
+    const auto view = wlSurface->view();
+    if (!view)
+        return nullptr;
+
+    auto window = Window::fromView(view);
+    if (!window || !window->m_isX11)
+        return nullptr;
+
+    const auto xwaylandSurface = window->m_xwaylandSurface.lock();
+    if (!xwaylandSurface || xwaylandSurface->m_surface.lock() != surface)
+        return nullptr;
+
+    if (isTrackedX11MainWindow(window))
+        return window;
+
+    return x11PopupOwner(window);
+}
+
+PHLWINDOW trackedX11OverrideRedirectForSurface(const SP<CWLSurfaceResource>& surface) {
+    if (!surface)
+        return nullptr;
+
+    const auto wlSurface = Desktop::View::CWLSurface::fromResource(surface);
+    if (!wlSurface)
+        return nullptr;
+
+    const auto view = wlSurface->view();
+    if (!view)
+        return nullptr;
+
+    auto window = Window::fromView(view);
+    if (!window || !window->m_isX11 || !window->isX11OverrideRedirect())
+        return nullptr;
+
+    const auto xwaylandSurface = window->m_xwaylandSurface.lock();
+    if (!xwaylandSurface || xwaylandSurface->m_surface.lock() != surface || !x11PopupOwner(window))
+        return nullptr;
+
+    return window;
+}
+
+void hookSetPointerFocus(CSeatManager* manager, SP<CWLSurfaceResource> surface, const Vector2D& local) {
+    auto adjustedSurface = surface;
+    Vector2D adjustedLocal = local;
+
+    // Hyprland can retain keyboard focus on the tiled parent while an
+    // override-redirect X11 menu is under the pointer. Redirect pointer focus
+    // to that menu only inside its transformed visible bounds.
+    const auto directWindow = trackedX11MainWindowForSurface(surface);
+    if (directWindow && directWindow->m_xwaylandSurface.lock()->m_surface.lock() == surface) {
+        const float directScale = scaleFor(directWindow.get());
+        if (directScale < Lens::MAX_SCALE && directWindow->m_X11SurfaceScaledBy > 0.F) {
+            const Vector2D physicalPosition = directWindow->position(Desktop::View::IGeometric::GEOMETRIC_CURRENT) + local / directWindow->m_X11SurfaceScaledBy;
+            const auto popup = x11PopupAt(directWindow, physicalPosition, directScale);
+            if (popup) {
+                const auto popupSurface = popup->m_xwaylandSurface.lock() ? popup->m_xwaylandSurface.lock()->m_surface.lock() : SP<CWLSurfaceResource>{};
+                if (popupSurface) {
+                    const auto visibleBox = scaledPopupBox(popup->geometricBox(Desktop::View::IGeometric::GEOMETRIC_CURRENT), directWindow, directScale);
+                    adjustedSurface = popupSurface;
+                    adjustedLocal = (physicalPosition - visibleBox.pos()) * popup->m_X11SurfaceScaledBy;
+                }
+            }
+        }
+    }
+
+    const auto window = trackedX11MainWindowForSurface(adjustedSurface);
+    const float scale = window ? scaleFor(window.get()) : Lens::MAX_SCALE;
+    if (scale >= Lens::MAX_SCALE) {
+        reinterpret_cast<SetPointerFocusFn>(g_setPointerFocusHook->m_original)(manager, std::move(adjustedSurface), adjustedLocal);
+        return;
+    }
+
+    reinterpret_cast<SetPointerFocusFn>(g_setPointerFocusHook->m_original)(manager, std::move(adjustedSurface), adjustedLocal / scale);
+}
+
+void hookSendPointerMotion(CSeatManager* manager, uint32_t timeMs, const Vector2D& local) {
+    const auto surface = manager ? manager->m_state.pointerFocus.lock() : SP<CWLSurfaceResource>{};
+    const auto window = trackedX11MainWindowForSurface(surface);
+    const float scale = window ? scaleFor(window.get()) : Lens::MAX_SCALE;
+    if (scale >= Lens::MAX_SCALE) {
+        reinterpret_cast<SendPointerMotionFn>(g_sendPointerMotionHook->m_original)(manager, timeMs, local);
+        return;
+    }
+
+    const auto popup = trackedX11OverrideRedirectForSurface(surface);
+    if (popup && x11PopupOwner(popup) == window && g_pInputManager && popup->m_X11SurfaceScaledBy > 0.F) {
+        const auto visibleBox = scaledPopupBox(popup->geometricBox(Desktop::View::IGeometric::GEOMETRIC_CURRENT), window, scale);
+        const auto physicalPosition = g_pInputManager->getMouseCoordsInternal();
+        const auto popupLocal = (physicalPosition - visibleBox.pos()) * (popup->m_X11SurfaceScaledBy / scale);
+        reinterpret_cast<SendPointerMotionFn>(g_sendPointerMotionHook->m_original)(manager, timeMs, popupLocal);
+        return;
+    }
+
+    reinterpret_cast<SendPointerMotionFn>(g_sendPointerMotionHook->m_original)(manager, timeMs, local / scale);
+}
+
+struct HookSpec {
+    const char* mangledFragment;
+    const char* demangledFragment;
+    const void* replacement;
+    CFunctionHook** destination;
+};
+
+bool resolveHooks(HANDLE handle, std::vector<std::pair<void*, const HookSpec*>>& resolved, const HookSpec* specs, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        const auto matches = HyprlandAPI::findFunctionsByName(handle, specs[i].mangledFragment);
+        if (matches.size() != 1 || matches.front().demangled.find(specs[i].demangledFragment) == std::string::npos) {
+            Log::logger->log(Log::ERR, "Omarchy Lens: ABI-pinned method lookup failed for {} ({} matches)", specs[i].demangledFragment, matches.size());
+            return false;
+        }
+        resolved.emplace_back(matches.front().address, &specs[i]);
+    }
+    return true;
+}
+
+void removeInstalledHooks() {
+    for (auto* hook : {g_realToReportSizeHook, g_sendWindowSizeHook, g_getTexBoxHook, g_calculateUVHook, g_windowSurfaceAtHook, g_surfaceLocalAtHook,
+                       g_setPointerFocusHook, g_sendPointerMotionHook}) {
+        if (hook && g_plugin)
+            HyprlandAPI::removeFunctionHook(g_plugin, hook);
+    }
+    g_realToReportSizeHook = nullptr;
+    g_sendWindowSizeHook = nullptr;
+    g_getTexBoxHook = nullptr;
+    g_calculateUVHook = nullptr;
+    g_windowSurfaceAtHook = nullptr;
+    g_surfaceLocalAtHook = nullptr;
+    g_setPointerFocusHook = nullptr;
+    g_sendPointerMotionHook = nullptr;
+}
+
+bool installHooks(HANDLE handle) {
+    const HookSpec specs[] = {
+        {"_ZN7Desktop4View7CWindow16realToReportSizeEv", "CWindow::realToReportSize()", reinterpret_cast<const void*>(hookRealToReportSize), &g_realToReportSizeHook},
+        {"_ZN7Desktop4View7CWindow14sendWindowSizeE", "CWindow::sendWindowSize(", reinterpret_cast<const void*>(hookSendWindowSize), &g_sendWindowSizeHook},
+        {"_ZN19CSurfacePassElement9getTexBoxEv", "CSurfacePassElement::getTexBox()", reinterpret_cast<const void*>(hookGetTexBox), &g_getTexBoxHook},
+        {"_ZN6Render16IElementRenderer21calculateUVForSurfaceE", "IElementRenderer::calculateUVForSurface(", reinterpret_cast<const void*>(hookCalculateUV), &g_calculateUVHook},
+        {"_ZNK7Desktop14CViewHitTester15windowSurfaceAtE", "CViewHitTester::windowSurfaceAt(", reinterpret_cast<const void*>(hookWindowSurfaceAt), &g_windowSurfaceAtHook},
+        {"_ZNK7Desktop14CViewHitTester14surfaceLocalAtE", "CViewHitTester::surfaceLocalAt(", reinterpret_cast<const void*>(hookSurfaceLocalAt), &g_surfaceLocalAtHook},
+        {"_ZN12CSeatManager15setPointerFocusE", "CSeatManager::setPointerFocus(", reinterpret_cast<const void*>(hookSetPointerFocus), &g_setPointerFocusHook},
+        {"_ZN12CSeatManager17sendPointerMotionE", "CSeatManager::sendPointerMotion(", reinterpret_cast<const void*>(hookSendPointerMotion), &g_sendPointerMotionHook},
+    };
+
+    std::vector<std::pair<void*, const HookSpec*>> resolved;
+    if (!resolveHooks(handle, resolved, specs, std::size(specs)))
+        return false;
+
+    for (const auto& [source, spec] : resolved) {
+        auto* hook = HyprlandAPI::createFunctionHook(handle, source, spec->replacement);
+        if (!hook) {
+            Log::logger->log(Log::ERR, "Omarchy Lens: failed to install ABI-guarded hook {}", spec->demangledFragment);
+            removeInstalledHooks();
+            return false;
+        }
+        hook->hook();
+        if (!hook->m_original) {
+            Log::logger->log(Log::ERR, "Omarchy Lens: failed to install ABI-guarded hook {}", spec->demangledFragment);
+            removeInstalledHooks();
+            HyprlandAPI::removeFunctionHook(handle, hook);
+            return false;
+        }
+        *spec->destination = hook;
+    }
+    return true;
+}
+
+} // namespace
+
+APICALL EXPORT std::string PLUGIN_API_VERSION() {
+    return HYPRLAND_API_VERSION;
+}
+
+APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
+    g_plugin = handle;
+    const auto version = HyprlandAPI::getHyprlandVersion(handle);
+    if (version.hash != REQUIRED_HASH) {
+        Log::logger->log(Log::ERR, "Omarchy Lens requires Hyprland ABI {}; running {}. No hooks installed.", REQUIRED_HASH, version.hash);
+        throw std::runtime_error("Omarchy Lens requires a different Hyprland ABI");
+    }
+
+    if (!installHooks(handle)) {
+        Log::logger->log(Log::ERR, "Omarchy Lens: required pinned methods are unavailable; no service enabled");
+        throw std::runtime_error("Omarchy Lens hook installation failed");
+    }
+
+    g_enabled = true;
+    g_openListener = Event::bus()->m_events.window.openLate.listen([](const PHLWINDOW& window) { beginWindow(window); });
+    return {"omarchy-lens", "Lens native window-density service", "Omarchy Lens", "0.1"};
+}
+
+APICALL EXPORT void PLUGIN_EXIT() {
+    g_enabled = false;
+    g_openListener = {};
+    if (g_timer) {
+        auto timer = g_timer;
+        timer->cancel();
+        if (g_pEventLoopManager)
+            g_pEventLoopManager->removeTimer(timer);
+        g_timer.reset();
+    }
+
+    std::vector<PHLWINDOW> restore;
+    restore.reserve(g_windows.size());
+    for (auto& [raw, state] : g_windows) {
+        (void)raw;
+        if (auto window = state.window.lock())
+            restore.push_back(std::move(window));
+    }
+    g_windows.clear();
+    for (const auto& window : restore)
+        window->sendWindowSize(true);
+
+    removeInstalledHooks();
+    g_plugin = nullptr;
+}

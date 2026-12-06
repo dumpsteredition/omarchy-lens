@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.dumpsteredition.omarchy-lens",
+  "name": "Lens",
+  "version": "0.1.0",
+  "author": "Dumpster Edition",
+  "description": "A lightweight native Hyprland service for Lens window-density behavior.",
+  "kinds": [
+    "service",
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "service": "ui/Service.qml",
+    "barWidget": "ui/LensButton.qml"
+  },
+  "barWidget": {
+    "displayName": "Lens",
+    "description": "Toggle Lens window-density behavior.",
+    "category": "Tools",
+    "allowMultiple": false,
+    "defaultSection": "centerBegin"
+  }
+}
