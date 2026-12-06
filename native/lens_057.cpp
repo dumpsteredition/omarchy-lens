@@ -47,6 +47,7 @@ struct WindowScale {
     float lastApplied = Lens::MAX_SCALE;
     Clock::time_point started = Clock::now();
     bool finalConfigureSent = false;
+    bool suspended = false;
 };
 
 HANDLE g_plugin = nullptr;
@@ -54,6 +55,7 @@ bool g_enabled = false;
 std::unordered_map<Window*, WindowScale> g_windows;
 SP<CEventLoopTimer> g_timer;
 CHyprSignalListener g_openListener;
+CHyprSignalListener g_fullscreenListener;
 
 CFunctionHook* g_targetSendWindowSizeHook = nullptr;
 CFunctionHook* g_getTexBoxHook = nullptr;
@@ -96,13 +98,18 @@ float scaleAt(const WindowScale& state, Clock::time_point now) {
     return Lens::ease(state.from, state.target, elapsed);
 }
 
-bool isOrdinaryTiled(const PHLWINDOW& window) {
+Lens::WindowDisposition windowDisposition(const PHLWINDOW& window) {
     if (!window)
-        return false;
-    if (Fullscreen::controller()->isFullscreen(window) || !window->mapped() || window->isFloating() || !window->backend().valid())
-        return false;
+        return Lens::WindowDisposition::Ineligible;
 
-    return !window->backend().parent() && !window->backend().traits().overrideRedirect;
+    const bool fullscreen = Fullscreen::controller()->isFullscreen(window);
+    const bool otherwiseEligible = window->mapped() && !window->isFloating() && window->backend().valid() && !window->backend().parent() &&
+                                   !window->backend().traits().overrideRedirect;
+    return Lens::windowDisposition(fullscreen, otherwiseEligible);
+}
+
+bool isOrdinaryTiled(const PHLWINDOW& window) {
+    return windowDisposition(window) == Lens::WindowDisposition::Eligible;
 }
 
 float scaleFor(Window* window) {
@@ -110,6 +117,9 @@ float scaleFor(Window* window) {
         return Lens::MAX_SCALE;
     const auto it = g_windows.find(window);
     if (it == g_windows.end())
+        return Lens::MAX_SCALE;
+    const auto tracked = it->second.window.lock();
+    if (!tracked || !isOrdinaryTiled(tracked))
         return Lens::MAX_SCALE;
     return scaleAt(it->second, Clock::now());
 }
@@ -188,14 +198,25 @@ void onAnimationTimer(SP<CEventLoopTimer> timer, void*) {
             continue;
         }
 
-        if (!isOrdinaryTiled(window)) {
+        const auto eligibility = windowDisposition(window);
+        if (eligibility == Lens::WindowDisposition::FullscreenSuspended) {
+            Lens::suspendWindow(it->second, now);
+            ++it;
+            continue;
+        }
+
+        if (eligibility == Lens::WindowDisposition::Ineligible) {
             it = g_windows.erase(it);
             window->sendWindowSize(true);
             continue;
         }
 
         const auto size = window->size(Desktop::View::IGeometric::GEOMETRIC_GOAL);
-        retarget(it->second, Lens::targetScale(size.x, size.y), now);
+        const auto target = Lens::targetScale(size.x, size.y);
+        if (it->second.suspended)
+            Lens::resumeWindow(it->second, target, now);
+        else
+            retarget(it->second, target, now);
         const float scale = scaleAt(it->second, now);
         const bool transitionComplete = std::chrono::duration<double>(now - it->second.started).count() >= Lens::EASE_SECONDS;
         if (!transitionComplete && std::abs(scale - it->second.lastApplied) >= 0.0005F) {
@@ -212,7 +233,7 @@ void onAnimationTimer(SP<CEventLoopTimer> timer, void*) {
                 g_pHyprRenderer->damageWindow(window, true);
         }
 
-        if (std::chrono::duration<double>(now - it->second.started).count() < Lens::EASE_SECONDS)
+        if (!it->second.finalConfigureSent && std::chrono::duration<double>(now - it->second.started).count() < Lens::EASE_SECONDS)
             keepRunning = true;
         ++it;
     }
@@ -278,7 +299,14 @@ void hookTargetSendWindowSize(WindowTarget* target, bool force) {
         return;
     }
 
-    if (!isOrdinaryTiled(window)) {
+    const auto eligibility = windowDisposition(window);
+    if (eligibility == Lens::WindowDisposition::FullscreenSuspended) {
+        Lens::suspendWindow(found->second, Clock::now());
+        originalTargetSendWindowSize()(target, force);
+        return;
+    }
+
+    if (eligibility == Lens::WindowDisposition::Ineligible) {
         g_windows.erase(found);
         originalTargetSendWindowSize()(target, force);
         return;
@@ -286,8 +314,14 @@ void hookTargetSendWindowSize(WindowTarget* target, bool force) {
 
     const auto size = window->size(Desktop::View::IGeometric::GEOMETRIC_GOAL);
     const auto now = Clock::now();
-    if (retarget(found->second, Lens::targetScale(size.x, size.y), now))
+    const auto targetScale = Lens::targetScale(size.x, size.y);
+    if (found->second.suspended) {
+        Lens::resumeWindow(found->second, targetScale, now);
+        if (targetScale < Lens::MAX_SCALE)
+            ensureAnimationTimer();
+    } else if (retarget(found->second, targetScale, now)) {
         ensureAnimationTimer();
+    }
     const float scale = scaleAt(found->second, now);
     found->second.lastApplied = scale;
     if (scale >= Lens::MAX_SCALE) {
@@ -566,12 +600,17 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
 
     g_enabled = true;
     g_openListener = Event::bus()->m_events.window.openLate.listen([](const PHLWINDOW& window) { beginWindow(window); });
+    g_fullscreenListener = Event::bus()->m_events.window.fullscreen.listen([](const PHLWINDOW& window) {
+        if (g_enabled && window && g_windows.find(window.get()) != g_windows.end())
+            ensureAnimationTimer();
+    });
     return {"omarchy-lens", "Lens native window-density service", "Omarchy Lens", "0.1"};
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {
     g_enabled = false;
     g_openListener = {};
+    g_fullscreenListener = {};
     if (g_timer) {
         auto timer = g_timer;
         timer->cancel();

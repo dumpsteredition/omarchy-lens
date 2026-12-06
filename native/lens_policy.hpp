@@ -9,6 +9,40 @@ inline constexpr float MIN_SCALE = 0.75F;
 inline constexpr float MAX_SCALE = 1.0F;
 inline constexpr double EASE_SECONDS = 0.20;
 
+enum class WindowDisposition {
+    Eligible,
+    FullscreenSuspended,
+    Ineligible,
+};
+
+inline constexpr WindowDisposition windowDisposition(bool fullscreen, bool otherwiseEligible) noexcept {
+    if (!otherwiseEligible)
+        return WindowDisposition::Ineligible;
+    return fullscreen ? WindowDisposition::FullscreenSuspended : WindowDisposition::Eligible;
+}
+
+template <typename State, typename TimePoint>
+inline void suspendWindow(State& state, const TimePoint& now) {
+    if (state.suspended)
+        return;
+    state.suspended = true;
+    state.from = MAX_SCALE;
+    state.target = MAX_SCALE;
+    state.lastApplied = MAX_SCALE;
+    state.started = now;
+    state.finalConfigureSent = true;
+}
+
+template <typename State, typename TimePoint>
+inline void resumeWindow(State& state, float target, const TimePoint& now) {
+    state.suspended = false;
+    state.from = MAX_SCALE;
+    state.target = target;
+    state.lastApplied = MAX_SCALE;
+    state.started = now;
+    state.finalConfigureSent = target >= MAX_SCALE;
+}
+
 inline float dimensionScale(double value, double low, double high) {
     if (!std::isfinite(value) || value <= 0.0)
         return MAX_SCALE;
