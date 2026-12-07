@@ -2,9 +2,9 @@
   "schemaVersion": 1,
   "id": "io.github.dumpsteredition.omarchy-lens",
   "name": "Lens",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "author": "Dumpster Edition",
-  "description": "A lightweight native Hyprland service for Lens window-density behavior.",
+  "description": "Fits more content into narrow tiles without moving the dividers. Turn it on for windows you already have open.",
   "kinds": [
     "service",
     "bar-widget"
@@ -15,7 +15,7 @@
   },
   "barWidget": {
     "displayName": "Lens",
-    "description": "Toggle Lens window-density behavior.",
+    "description": "Turn per-tile scaling on or off for open windows.",
     "category": "Tools",
     "allowMultiple": false,
     "defaultSection": "centerBegin"
