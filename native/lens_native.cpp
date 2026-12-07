@@ -5,6 +5,7 @@
 #include <desktop/state/WindowState.hpp>
 #include <desktop/state/FocusState.hpp>
 #include <desktop/view/Window.hpp>
+#include <desktop/view/Popup.hpp>
 #include <desktop/view/WLSurface.hpp>
 #include <event/EventBus.hpp>
 #include <managers/fullscreen/FullscreenController.hpp>
@@ -15,6 +16,7 @@
 #include <render/Renderer.hpp>
 #include <render/pass/SurfacePassElement.hpp>
 #include <protocols/core/Compositor.hpp>
+#include <protocols/core/Subcompositor.hpp>
 #include <xwayland/XSurface.hpp>
 #include <hyprutils/signal/Listener.hpp>
 
@@ -24,6 +26,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -55,6 +58,7 @@ CHyprSignalListener g_fullscreenListener;
 
 CFunctionHook* g_realToReportSizeHook = nullptr;
 CFunctionHook* g_sendWindowSizeHook = nullptr;
+CFunctionHook* g_damageSurfaceHook = nullptr;
 CFunctionHook* g_getTexBoxHook = nullptr;
 CFunctionHook* g_calculateUVHook = nullptr;
 CFunctionHook* g_windowSurfaceAtHook = nullptr;
@@ -64,6 +68,7 @@ CFunctionHook* g_sendPointerMotionHook = nullptr;
 
 using RealToReportSizeFn = Vector2D (*)(Window*);
 using SendWindowSizeFn = void (*)(Window*, bool);
+using DamageSurfaceFn = void (*)(void*, SP<CWLSurfaceResource>, double, double, double);
 using GetTexBoxFn = CBox (*)(PassElement*);
 using CalculateUVFn = void (*)(ElementRenderer*, PHLWINDOW, SP<CWLSurfaceResource>, PHLMONITOR, bool, const Vector2D&, const Vector2D&, bool);
 using WindowSurfaceAtFn = SP<CWLSurfaceResource> (*)(const HitTester*, const Vector2D&, PHLWINDOW, Vector2D&);
@@ -77,6 +82,10 @@ RealToReportSizeFn originalRealToReportSize() {
 
 SendWindowSizeFn originalSendWindowSize() {
     return reinterpret_cast<SendWindowSizeFn>(g_sendWindowSizeHook->m_original);
+}
+
+DamageSurfaceFn originalDamageSurface() {
+    return reinterpret_cast<DamageSurfaceFn>(g_damageSurfaceHook->m_original);
 }
 
 GetTexBoxFn originalGetTexBox() {
@@ -270,20 +279,29 @@ void ensureAnimationTimer() {
 }
 
 void beginWindow(const PHLWINDOW& window) {
-    if (!g_enabled || !isOrdinaryTiled(window))
+    if (!g_enabled || !window || Lens::hasLiveEnrollment(g_windows, window))
+        return;
+
+    const auto disposition = windowDisposition(window);
+    if (disposition == Lens::WindowDisposition::Ineligible)
         return;
 
     const auto now = Clock::now();
-    const auto size = window->size(Desktop::View::IGeometric::GEOMETRIC_GOAL);
     WindowScale state;
     state.window = window;
-    state.from = Lens::MAX_SCALE;
-    state.target = Lens::targetScale(size.x, size.y);
-    state.lastApplied = Lens::MAX_SCALE;
     state.started = now;
-    g_windows[window.get()] = state;
+    if (disposition == Lens::WindowDisposition::FullscreenSuspended) {
+        Lens::suspendWindow(state, now);
+        g_windows.emplace(window.get(), std::move(state));
+        return;
+    }
 
-    if (std::abs(state.target - Lens::MAX_SCALE) > 0.0005F)
+    const auto size = window->size(Desktop::View::IGeometric::GEOMETRIC_GOAL);
+    const auto target = Lens::targetScale(size.x, size.y);
+    state.target = target;
+    g_windows.emplace(window.get(), std::move(state));
+
+    if (std::abs(target - Lens::MAX_SCALE) > 0.0005F)
         ensureAnimationTimer();
     window->sendWindowSize(true);
 }
@@ -466,6 +484,77 @@ PHLWINDOW trackedX11OverrideRedirectForSurface(const SP<CWLSurfaceResource>& sur
     return window;
 }
 
+PHLWINDOW damageOwnerForSurface(SP<CWLSurfaceResource> surface) {
+    // Subsurface commits are damaged as their own resources. Resolve their
+    // Wayland surface tree back to its root before looking up the Lens owner.
+    for (size_t depth = 0; surface && depth < 64 && surface->m_role && surface->m_role->role() == SURFACE_ROLE_SUBSURFACE; ++depth) {
+        const auto role = dynamicPointerCast<CSubsurfaceRole>(surface->m_role);
+        const auto subsurface = role ? role->m_subsurface.lock() : SP<CWLSubsurfaceResource>{};
+        const auto parent = subsurface ? subsurface->t1Parent() : SP<CWLSurfaceResource>{};
+        if (!parent || parent == surface)
+            return nullptr;
+        surface = parent;
+    }
+
+    const auto wlSurface = Desktop::View::CWLSurface::fromResource(surface);
+    const auto view = wlSurface ? wlSurface->view() : SP<Desktop::View::IView>{};
+    if (!view)
+        return nullptr;
+
+    if (const auto popup = Desktop::View::CPopup::fromView(view)) {
+        // In the 0.56.2 ABI a popup exposes its T1 owner surface, not a window.
+        // Resolve through the real view so layer-owned and detached popups fail closed.
+        const auto t1Owner = popup->getT1Owner();
+        if (!t1Owner)
+            return nullptr;
+        const auto ownerView = t1Owner->view();
+        if (!ownerView)
+            return nullptr;
+        const auto ownerWindow = Window::fromView(ownerView);
+        if (!ownerWindow)
+            return nullptr;
+        return ownerWindow;
+    }
+
+    const auto window = Window::fromView(view);
+    if (!window)
+        return nullptr;
+    if (const auto popupOwner = x11PopupOwner(window))
+        return popupOwner;
+    return window;
+}
+
+bool hasNonEmptySurfaceDamage(const SP<CWLSurfaceResource>& surface) {
+    if (!surface)
+        return false;
+
+    const auto& current = surface->m_current;
+    if (!current.texture || current.size.x <= 0.0 || current.size.y <= 0.0 || current.bufferSize.x <= 0.0 || current.bufferSize.y <= 0.0)
+        return false;
+
+    // In 0.56.2 computeDamage() has no un-clipped overload: it clips to the
+    // stock presentation box. Inspect the real pending damage directly instead
+    // so a scaled owner's valid client update outside that box is still seen.
+    // Both regions are reset/consumed by stock commit handling; reading them
+    // here does not mutate pending state or trigger callback-only commits.
+    return !current.damage.empty() || !current.bufferDamage.empty();
+}
+
+void hookDamageSurface(void* renderer, SP<CWLSurfaceResource> surface, double x, double y, double scale) {
+    const auto owner = g_enabled ? damageOwnerForSurface(surface) : PHLWINDOW{};
+    const float ownerScale = owner ? scaleFor(owner.get()) : Lens::MAX_SCALE;
+    const bool hasDamage = ownerScale < Lens::MAX_SCALE && hasNonEmptySurfaceDamage(surface);
+    const bool refreshOwner = owner && Lens::shouldForceFullWindowDamage(hasDamage, ownerScale);
+
+    originalDamageSurface()(renderer, surface, x, y, scale);
+
+    // A real partial surface update can map outside the stock logical damage
+    // rectangle after Lens scales the rendered surface. Repaint only its
+    // enrolled owner; empty commits and all stock/unscaled windows stay alone.
+    if (refreshOwner && g_pHyprRenderer)
+        g_pHyprRenderer->damageWindow(owner, true);
+}
+
 void hookSetPointerFocus(CSeatManager* manager, SP<CWLSurfaceResource> surface, const Vector2D& local) {
     auto adjustedSurface = surface;
     Vector2D adjustedLocal = local;
@@ -541,13 +630,14 @@ bool resolveHooks(HANDLE handle, std::vector<std::pair<void*, const HookSpec*>>&
 }
 
 void removeInstalledHooks() {
-    for (auto* hook : {g_realToReportSizeHook, g_sendWindowSizeHook, g_getTexBoxHook, g_calculateUVHook, g_windowSurfaceAtHook, g_surfaceLocalAtHook,
-                       g_setPointerFocusHook, g_sendPointerMotionHook}) {
+    for (auto* hook : {g_realToReportSizeHook, g_sendWindowSizeHook, g_damageSurfaceHook, g_getTexBoxHook, g_calculateUVHook, g_windowSurfaceAtHook,
+                       g_surfaceLocalAtHook, g_setPointerFocusHook, g_sendPointerMotionHook}) {
         if (hook && g_plugin)
             HyprlandAPI::removeFunctionHook(g_plugin, hook);
     }
     g_realToReportSizeHook = nullptr;
     g_sendWindowSizeHook = nullptr;
+    g_damageSurfaceHook = nullptr;
     g_getTexBoxHook = nullptr;
     g_calculateUVHook = nullptr;
     g_windowSurfaceAtHook = nullptr;
@@ -560,6 +650,9 @@ bool installHooks(HANDLE handle) {
     const HookSpec specs[] = {
         {"_ZN7Desktop4View7CWindow16realToReportSizeEv", "CWindow::realToReportSize()", reinterpret_cast<const void*>(hookRealToReportSize), &g_realToReportSizeHook},
         {"_ZN7Desktop4View7CWindow14sendWindowSizeE", "CWindow::sendWindowSize(", reinterpret_cast<const void*>(hookSendWindowSize), &g_sendWindowSizeHook},
+        {"_ZN6Render13IHyprRenderer13damageSurfaceEN9Hyprutils6Memory14CSharedPointerI18CWLSurfaceResourceEEddd",
+         "Render::IHyprRenderer::damageSurface(Hyprutils::Memory::CSharedPointer<CWLSurfaceResource>, double, double, double)",
+         reinterpret_cast<const void*>(hookDamageSurface), &g_damageSurfaceHook},
         {"_ZN19CSurfacePassElement9getTexBoxEv", "CSurfacePassElement::getTexBox()", reinterpret_cast<const void*>(hookGetTexBox), &g_getTexBoxHook},
         {"_ZN6Render16IElementRenderer21calculateUVForSurfaceE", "IElementRenderer::calculateUVForSurface(", reinterpret_cast<const void*>(hookCalculateUV), &g_calculateUVHook},
         {"_ZNK7Desktop14CViewHitTester15windowSurfaceAtE", "CViewHitTester::windowSurfaceAt(", reinterpret_cast<const void*>(hookWindowSurfaceAt), &g_windowSurfaceAtHook},
@@ -616,6 +709,11 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
         if (g_enabled && window && g_windows.find(window.get()) != g_windows.end())
             ensureAnimationTimer();
     });
+
+    const auto startupWindows = Desktop::windowState()->windows();
+    for (const auto& window : startupWindows)
+        beginWindow(window);
+
     return {"omarchy-lens", "Lens native window-density service", "Omarchy Lens", "0.1"};
 }
 
@@ -631,16 +729,29 @@ APICALL EXPORT void PLUGIN_EXIT() {
         g_timer.reset();
     }
 
-    std::vector<PHLWINDOW> restore;
+    struct RestoreEntry {
+        PHLWINDOW window;
+        bool suspended;
+    };
+    std::vector<RestoreEntry> restore;
     restore.reserve(g_windows.size());
     for (auto& [raw, state] : g_windows) {
         (void)raw;
-        if (auto window = state.window.lock())
-            restore.push_back(std::move(window));
+        if (auto window = state.window.lock()) {
+            const bool suspended = windowDisposition(window) == Lens::WindowDisposition::FullscreenSuspended;
+            restore.push_back({std::move(window), suspended});
+        }
     }
     g_windows.clear();
-    for (const auto& window : restore)
-        window->sendWindowSize(true);
+    for (const auto& entry : restore) {
+        Lens::restoreWindow(
+            entry.window, entry.suspended,
+            [](const PHLWINDOW& window) { window->sendWindowSize(true); },
+            [](const PHLWINDOW& window) {
+                if (g_pHyprRenderer)
+                    g_pHyprRenderer->damageWindow(window, true);
+            });
+    }
 
     removeInstalledHooks();
     g_plugin = nullptr;
